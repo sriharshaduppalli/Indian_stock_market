@@ -138,7 +138,21 @@ class PredictionEngine:
         )
 
     @staticmethod
-    def _indicator_net(p0_math: Optional[dict[str, Any]]) -> tuple[float, list[str]]:
+    def _indicator_net(
+        p0_math: Optional[dict[str, Any]],
+        weights: Optional[dict[str, float]] = None,
+    ) -> tuple[float, list[str]]:
+        """Blend indicator cues. `weights` may carry walk-forward tuned values.
+
+        Tuned weights come from quantum_inspired.tune_indicator_weights and are
+        only passed on when they beat the hand weights walk-forward. The blend
+        remains an indicator bias score, not a calibrated probability.
+        """
+        w = weights or {}
+        w_supertrend = w.get("supertrend", 1.0)
+        w_macd = w.get("macd_hist", 0.5)
+        w_rs = w.get("momentum_atr", 0.5)
+        w_rsi = w.get("rsi_contrarian", 1.0)
         notes: list[str] = []
         net = 0.0
         if not isinstance(p0_math, dict):
@@ -148,27 +162,27 @@ class PredictionEngine:
         macd_h = (p0_math.get("macd") or {}).get("histogram")
         rs20 = (p0_math.get("vs_nifty") or {}).get("rs_20d")
         if st == "bullish":
-            net += 1
+            net += w_supertrend
             notes.append("Supertrend bullish")
         elif st == "bearish":
-            net -= 1
+            net -= w_supertrend
             notes.append("Supertrend bearish")
         if isinstance(macd_h, (int, float)):
-            net += 0.5 if macd_h > 0 else -0.5
+            net += w_macd if macd_h > 0 else -w_macd
             notes.append("MACD histogram " + ("positive" if macd_h > 0 else "negative"))
         if isinstance(rs20, (int, float)):
             if rs20 >= 1.03:
-                net += 0.5
+                net += w_rs
                 notes.append(f"RS vs Nifty {rs20:.3f}")
             elif rs20 <= 0.97:
-                net -= 0.5
+                net -= w_rs
                 notes.append(f"RS vs Nifty {rs20:.3f}")
         if isinstance(rsi, (int, float)):
             if rsi >= 70:
-                net -= 1.5
+                net -= 1.5 * w_rsi
                 notes.append(f"Wilder RSI {rsi:.1f} stretched")
             elif rsi <= 30:
-                net += 1.0
+                net += 1.0 * w_rsi
                 notes.append(f"Wilder RSI {rsi:.1f} washed out")
         return net, notes
 
@@ -282,11 +296,25 @@ class PredictionEngine:
         resolved_entity: dict | None = None,
         trade_plan: dict | None = None,
         p0_math: dict | None = None,
+        tuned: dict | None = None,
     ) -> PredictionSignals:
-        """Generate multi-horizon scenario signals from indicators + structure."""
+        """Generate multi-horizon scenario signals from indicators + structure.
+
+        `tuned` (optional) carries walk-forward tuned blend weights from
+        quantum_inspired.tune_indicator_weights plus its hit-rate note; when the
+        tuned weights do not beat the hand weights walk-forward the caller
+        passes None and the hand weights stay.
+        """
         bullish, bearish, key_signals = self._score_items(context_items)
         kb_net = float(bullish - bearish)
-        ind_net, ind_notes = self._indicator_net(p0_math)
+        tuned_weights = (tuned or {}).get("weights") if isinstance(tuned, dict) else None
+        ind_net, ind_notes = self._indicator_net(p0_math, weights=tuned_weights)
+        if isinstance(tuned, dict) and tuned.get("weights"):
+            ind_notes.append(
+                f"Weights walk-forward tuned ({tuned.get('hitRate', 0):.0%} hit vs "
+                f"{tuned.get('baselineHitRate', 0):.0%} hand weights; quantum-inspired annealing, "
+                "classical CPU)"
+            )
         plan = trade_plan or (p0_math or {}).get("trade_plan") if isinstance(p0_math, dict) else trade_plan
         if not isinstance(plan, dict):
             plan = {}

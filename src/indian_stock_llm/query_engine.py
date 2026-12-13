@@ -25,6 +25,44 @@ from .builtin_knowledge import builtin_knowledge_items
 from .learning_loop import ContinualLearningManager, DailyFeedbackAnalyzer, FeedbackLearningPipeline
 from .model_serving import HttpModelBackend, ModelOrchestrator, TemplateModelBackend
 from .prediction import PredictionEngine, PredictionSignals
+
+# Walk-forward tuned prediction weights, cached per symbol until new bars arrive.
+_TUNED_WEIGHTS_CACHE: dict[str, tuple[str, dict]] = {}
+
+
+def _tuned_prediction_weights(symbol: str) -> dict | None:
+    """Quantum-inspired (annealing) blend weights for one symbol, or None.
+
+    Kept only when the tuned weights beat the hand weights walk-forward; cached
+    until the symbol prints a newer bar so a chat retry never re-anneals.
+    """
+    symbol = (symbol or "").strip().upper()
+    if not symbol:
+        return None
+    try:
+        from . import analysis_math as am
+        from .quantum_inspired import tune_indicator_weights
+
+        frame = am._load_ohlcv(symbol, "1y") or am._load_ohlcv(symbol)
+        if not frame:
+            return None
+        dates = frame.get("dates") or []
+        stamp = str(dates[-1]) if dates else ""
+        hit = _TUNED_WEIGHTS_CACHE.get(symbol)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        tuned = tune_indicator_weights(
+            list(frame.get("high") or []),
+            list(frame.get("low") or []),
+            list(frame.get("close") or []),
+        )
+        if tuned and len(_TUNED_WEIGHTS_CACHE) > 200:
+            _TUNED_WEIGHTS_CACHE.clear()
+        if tuned:
+            _TUNED_WEIGHTS_CACHE[symbol] = (stamp, tuned)
+        return tuned
+    except Exception:
+        return None
 from .safety import SafetyPolicy
 import json
 from pathlib import Path
@@ -1191,12 +1229,19 @@ class StockMarketAssistant:
 
         if intent == "prediction" and isinstance(market_context, dict):
             try:
+                tuned = _tuned_prediction_weights(
+                    str((resolved_entity or {}).get("symbol") or "")
+                )
+            except Exception:
+                tuned = None
+            try:
                 pre_signals = self.prediction_engine.predict(
                     context_items=context_items,
                     deterministic_note=deterministic_note,
                     resolved_entity=resolved_entity,
                     trade_plan=market_context.get("trade_plan"),
                     p0_math=market_context.get("p0_math"),
+                    tuned=tuned,
                 )
                 market_context["prediction_signals"] = {
                     "intraday": {
@@ -1306,12 +1351,19 @@ class StockMarketAssistant:
                 prediction_signals = dict(market_context.get("prediction_signals") or {})
             elif intent == "prediction":
                 mc = market_context or {}
+                try:
+                    tuned = _tuned_prediction_weights(
+                        str((resolved_entity or {}).get("symbol") or "")
+                    )
+                except Exception:
+                    tuned = None
                 signals = self.prediction_engine.predict(
                     context_items=context_items,
                     deterministic_note=deterministic_note,
                     resolved_entity=resolved_entity,
                     trade_plan=mc.get("trade_plan") if isinstance(mc, dict) else None,
                     p0_math=mc.get("p0_math") if isinstance(mc, dict) else None,
+                    tuned=tuned,
                 )
                 prediction_signals = {
                     "intraday": {
