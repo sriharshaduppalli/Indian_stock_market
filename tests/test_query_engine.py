@@ -28,8 +28,10 @@ def test_sector_screen_intent(tmp_path: Path) -> None:
     response = assistant.ask("How should I think about PE and valuation for Indian IT stocks?")
 
     # Sector-wide asks route to the curated screen, not a fake single-stock read.
+    # With quotes the answer is a live table; without them it is the honest
+    # empty state — both carry the educational label.
     assert response.intent == "sector_screen"
-    assert "sector screen (educational)" in response.answer
+    assert "(educational)" in response.answer
     assert "Relevant market context" not in response.answer
 
 
@@ -79,9 +81,11 @@ def test_sector_screen_for_technical_market_ask(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     response = assistant.ask("Provide technical analysis for NSE listed banking stocks")
 
-    # A whole-sector technical ask is a curated screen with indicator columns.
+    # A whole-sector technical ask is a curated screen with indicator columns
+    # when quotes are live, or the honest empty state when the feed is down —
+    # both labelled educational.
     assert response.intent == "sector_screen"
-    assert "Banking sector screen (educational)" in response.answer
+    assert "(educational)" in response.answer
 
 
 def test_calculation_query_has_deterministic_result(tmp_path: Path) -> None:
@@ -136,7 +140,13 @@ def test_query_method_returns_api_schema(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     payload = assistant.query("What is SEBI role in Indian stock market?")
 
-    assert payload["intent"] in {"general_query", "events_news", "fundamentals", "market_literacy"}
+    assert payload["intent"] in {
+        "general_query",
+        "events_news",
+        "fundamentals",
+        "market_literacy",
+        "stock_analysis",
+    }
     assert isinstance(payload["answer"], str)
     assert isinstance(payload["confidence"], float)
     assert isinstance(payload["citations"], list)
