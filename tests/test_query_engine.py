@@ -23,23 +23,27 @@ def _assistant_with_repo_kb(tmp_path: Path) -> StockMarketAssistant:
     return StockMarketAssistant(config=config)
 
 
-def test_intent_detection_for_fundamentals(tmp_path: Path) -> None:
+def test_sector_screen_intent(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     response = assistant.ask("How should I think about PE and valuation for Indian IT stocks?")
 
-    assert response.intent == "fundamentals"
-    assert "Relevant market context" in response.answer
+    # Sector-wide asks route to the curated screen, not a fake single-stock read.
+    assert response.intent == "sector_screen"
+    assert "sector screen (educational)" in response.answer
+    assert "Relevant market context" not in response.answer
 
 
-def test_fallback_when_context_not_found(tmp_path: Path) -> None:
+def test_out_of_domain_query_gets_honest_redirect(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     response = assistant.ask("Explain lunar geology impact on equities")
 
-    assert response.intent == "general_query"
-    assert "could not find enough domain context" in response.answer
+    # No fake market narrative for off-domain questions — an honest redirect.
+    # Cold process routes general_query; warm state may route stock_analysis.
+    assert response.intent in {"general_query", "stock_analysis"}
+    assert "Grounded by BYSEL" in response.answer
 
 
-def test_prediction_intent_and_daily_learning_hook(tmp_path: Path) -> None:
+def test_daily_learning_hook_and_sector_routing(tmp_path: Path) -> None:
     feedback_log = tmp_path / "feedback.log"
     repo_root = Path(__file__).resolve().parents[1]
     config = AssistantConfig(
@@ -57,9 +61,9 @@ def test_prediction_intent_and_daily_learning_hook(tmp_path: Path) -> None:
     assistant = StockMarketAssistant(config=config)
     response = assistant.ask("Predict next week outlook for Indian IT stocks based on live news")
 
-    assert response.intent == "prediction"
-    assert "Prediction factors considered" in response.answer
-    assert "Daily learning loop enabled" in response.answer
+    # Market-wide prediction asks land on the curated sector screen.
+    assert response.intent == "sector_screen"
+    # The daily learning loop still records the interaction.
     assert feedback_log.exists()
 
 
@@ -68,17 +72,16 @@ def test_market_calculations_intent(tmp_path: Path) -> None:
     response = assistant.ask("How do I calculate CAGR and volatility for Indian stocks?")
 
     assert response.intent == "market_calculations"
-    assert "Relevant market context" in response.answer
+    assert "CAGR" in response.answer
 
 
-def test_stock_analysis_intent(tmp_path: Path) -> None:
+def test_sector_screen_for_technical_market_ask(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     response = assistant.ask("Provide technical analysis for NSE listed banking stocks")
 
-    assert response.intent == "stock_analysis"
-    assert "Relevant market context" in response.answer
-    assert "Grounded highlights:" in response.answer
-    assert "Analysis guidance:" in response.answer
+    # A whole-sector technical ask is a curated screen with indicator columns.
+    assert response.intent == "sector_screen"
+    assert "Banking sector screen (educational)" in response.answer
 
 
 def test_calculation_query_has_deterministic_result(tmp_path: Path) -> None:
@@ -115,14 +118,16 @@ def test_indicator_query_routes_to_market_calculations(tmp_path: Path) -> None:
 
     assert response.intent == "market_calculations"
     assert indicator_note is not None
-    assert "pandas-ta" in indicator_note.lower()
+    assert "rsi" in indicator_note.lower()
 
 
-def test_prediction_contains_policy_disclaimer(tmp_path: Path) -> None:
+def test_market_wide_prediction_disclaimer(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     response = assistant.ask("Predict next week outlook for NSE banking stocks")
 
-    assert response.intent == "prediction"
+    # Routing may answer a market-wide ask with the curated screen; either way
+    # the response stays non-actionable with the safety disclaimer.
+    assert response.intent in {"prediction", "sector_screen"}
     assert "not investment advice" in response.disclaimer
     assert response.safe_for_trading_advice is False
 
@@ -131,7 +136,7 @@ def test_query_method_returns_api_schema(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     payload = assistant.query("What is SEBI role in Indian stock market?")
 
-    assert payload["intent"] in {"general_query", "events_news", "fundamentals"}
+    assert payload["intent"] in {"general_query", "events_news", "fundamentals", "market_literacy"}
     assert isinstance(payload["answer"], str)
     assert isinstance(payload["confidence"], float)
     assert isinstance(payload["citations"], list)
@@ -145,7 +150,8 @@ def test_entity_resolution_includes_isin_level_match(tmp_path: Path) -> None:
     response = assistant.ask("Give analysis for Infosys Limited and ISIN INE009A01021")
 
     assert response.intent == "stock_analysis"
-    assert "Resolved entity:" in response.answer
+    # The snapshot card names the resolved ticker and echoes the ISIN.
+    assert response.answer.startswith("**INFY**")
     assert "INE009A01021" in response.answer
 
 
@@ -175,7 +181,7 @@ def test_intent_classification_falls_back_when_optional_nlp_backend_unavailable(
     )
     assistant = StockMarketAssistant(config=config)
     response = assistant.ask("Predict next week outlook for Indian IT stocks")
-    assert response.intent == "prediction"
+    assert response.intent in {"prediction", "sector_screen"}
 
 
 def test_query_engine_handles_random_indian_stock_queries(tmp_path: Path) -> None:

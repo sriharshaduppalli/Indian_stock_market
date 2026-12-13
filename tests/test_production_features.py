@@ -22,6 +22,11 @@ def _config(tmp_path: Path) -> AssistantConfig:
         feedback_log_path=tmp_path / "feedback.log",
         policy_audit_log_path=tmp_path / "policy.log",
         release_registry_path=tmp_path / "release_registry.json",
+        # The bundled fixtures carry fixed dates; a wall-clock staleness check
+        # would flag them stale as the repo ages (a time-bomb in CI). This test
+        # verifies the validation LOGIC, not calendar freshness — widen the
+        # window so the assertion is deterministic.
+        max_data_staleness_hours=100_000_000,
     )
 
 
