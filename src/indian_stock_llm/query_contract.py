@@ -322,7 +322,16 @@ def _symbol_candidates(query: str) -> list[str]:
 
         linked = [s for s in link_symbols(raw) if s not in _SKIP_TICKERS]
         if linked:
-            return list(dict.fromkeys(linked))
+            linked = list(dict.fromkeys(linked))
+            # link_symbols returns set/scan order, not the order the user typed.
+            # "Compare TCS and INFY" came back as [INFY, TCS], which made INFY the
+            # primary leg and left the payload reporting symbol=INFY with TCS's
+            # price. Order by first appearance in the sentence instead.
+            def _pos(sym: str) -> int:
+                idx = raw.upper().find(sym.upper())
+                return idx if idx >= 0 else 10**6
+
+            return sorted(linked, key=_pos)
     except Exception:
         pass
     try:

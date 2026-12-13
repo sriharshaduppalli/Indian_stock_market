@@ -123,9 +123,11 @@ class PredictionEngine:
         if isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and lo > 0 and hi > lo:
             band = f" Scenario band ₹{lo:.1f}–₹{hi:.1f}."
         rationale = (
-            f"{horizon} tape bias is {direction} (estimated probability {probability:.0%}) "
+            f"{horizon} tape bias is {direction} (indicator bias score {probability:.0%}, "
+            "not a calibrated probability) "
             f"from indicators + structure{ind_note}.{band} "
-            "Estimate only — not a guarantee. Validate with live NSE/BSE data."
+            "Score reflects how many signals lean each way — it is not a backtested win rate. "
+            "Validate with live NSE/BSE data."
         )
         return HorizonSignal(
             direction=direction,

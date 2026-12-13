@@ -1157,6 +1157,65 @@ def _compose_structured_answer_impl(
                 "fundamental": normalize_market_context(peer).get("fundamental"),
             }
 
+        # A named leg with no supplied peer context used to render as a row of
+        # "n/a" — a comparison with a blank side is worse than no comparison.
+        # Build missing legs from ISM's own quant pack, and backfill any field an
+        # existing leg is missing, so compare works with or without BYSEL enrich.
+        for name in named_ordered[:3] + ([symbol] if symbol else []):
+            if not name:
+                continue
+            existing = by_sym.get(name) or {}
+            ex_t = existing.get("technical") or {}
+            ex_f = existing.get("fundamental") or {}
+            needs = (
+                name not in by_sym
+                or existing.get("price") in (None, "", "n/a")
+                or existing.get("p0") in (None, {}, "")
+                or any(ex_f.get(k) in (None, "", "n/a") for k in ("pe", "pb", "roe"))
+            )
+            if not needs:
+                continue
+            try:
+                from .analysis_math import build_p0_analysis_pack
+
+                leg = build_p0_analysis_pack(name) or {}
+                if not leg.get("ok"):
+                    continue
+                val = leg.get("valuation_math") if isinstance(leg.get("valuation_math"), dict) else {}
+                perf = leg.get("company_performance") if isinstance(leg.get("company_performance"), dict) else {}
+                st = leg.get("supertrend") if isinstance(leg.get("supertrend"), dict) else {}
+                tech_merged = {
+                    "rsi": ex_t.get("rsi") if ex_t.get("rsi") not in (None, "", "n/a") else leg.get("wilder_rsi_14"),
+                    "trend": ex_t.get("trend") or st.get("direction") or (leg.get("trend_stage") or {}).get("dma_regime"),
+                }
+                fund_merged = {
+                    "pe": ex_f.get("pe") if ex_f.get("pe") not in (None, "", "n/a") else val.get("pe"),
+                    "pb": ex_f.get("pb") if ex_f.get("pb") not in (None, "", "n/a") else (val.get("pb") or perf.get("pb")),
+                    "roe": (
+                        ex_f.get("roe")
+                        if ex_f.get("roe") not in (None, "", "n/a")
+                        else (perf.get("roe_pct") or perf.get("roe"))
+                    ),
+                    "market_cap": (
+                        ex_f.get("market_cap")
+                        if ex_f.get("market_cap") not in (None, "", "n/a")
+                        else leg.get("market_cap")
+                    ),
+                }
+                by_sym[name] = {
+                    "symbol": name,
+                    "price": (
+                        existing.get("price")
+                        if existing.get("price") not in (None, "", "n/a")
+                        else leg.get("price")
+                    ),
+                    "technical": tech_merged,
+                    "fundamental": fund_merged,
+                    "p0": leg,
+                }
+            except Exception:
+                continue
+
         legs = named_ordered[:3] or list(by_sym.keys())
         rows = []
         for name in legs:
@@ -1223,7 +1282,31 @@ def _compose_structured_answer_impl(
                     f"Mcap={f.get('market_cap') or 'n/a'}"
                 )
 
-            # Simple winner heuristic
+            # Simple winner heuristic. Scores are rounded before comparison so a
+            # floating-point tail cannot decide the winner, and a genuine tie is
+            # reported as a tie instead of silently resolving by row order.
+            #
+            # Trend is derived from price vs its own moving averages rather than
+            # from a source-supplied string. ISM reports "bullish"/"bearish" while
+            # the enrich layer reports "strong_bullish"/"neutral"; scoring those
+            # strings made the two paths reach opposite verdicts on identical data.
+            def _trend_score(row: dict) -> float:
+                t = row.get("technical") or {}
+                p0 = row.get("p0") if isinstance(row.get("p0"), dict) else {}
+                stage = p0.get("trend_stage") if isinstance(p0.get("trend_stage"), dict) else {}
+                if stage:
+                    regime = str(stage.get("dma_regime") or "")
+                    if "golden" in regime or "uptrend" in regime:
+                        return 1.0
+                    if "death" in regime or "downtrend" in regime:
+                        return -1.0
+                    return 0.0
+                px = _num(row.get("price"))
+                sma50 = _num(t.get("sma50") or t.get("sma_50") or stage.get("sma_50"))
+                if px is not None and sma50 is not None and sma50 > 0:
+                    return 1.0 if px > sma50 else -1.0
+                return 0.0
+
             def _row_score(row: dict) -> float:
                 t = row.get("technical") or {}
                 f = row.get("fundamental") or {}
@@ -1234,25 +1317,31 @@ def _compose_structured_answer_impl(
                         s += 1
                     if rsi >= 70:
                         s -= 1
-                trend = str(t.get("trend") or "").lower()
-                if "bull" in trend:
-                    s += 1
-                if "bear" in trend:
-                    s -= 1
+                s += _trend_score(row)
                 pe = _num(f.get("pe"))
                 if pe is not None and 0 < pe < 30:
                     s += 0.5
                 roe = _num(f.get("roe"))
                 if roe is not None and roe >= 15:
                     s += 0.5
-                return s
+                return round(s, 3)
 
-            ranked = sorted(rows, key=_row_score, reverse=True)
+            scored = [(_row_score(row), str(row.get("symbol") or ""), row) for row in rows[:3]]
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            best_score, best_sym, _ = scored[0]
+            tied = [name for sc, name, _ in scored if sc == best_score]
             parts.append("")
-            parts.append(
-                f"**Bias (paper):** {ranked[0].get('symbol')} currently screens cleaner on "
-                "available RSI/trend/P/E/ROE cues — still verify guidance and valuation vs history."
-            )
+            if len(tied) > 1:
+                parts.append(
+                    f"**Bias (paper):** {', '.join(tied)} score level on the available "
+                    "RSI/trend/P/E/ROE cues — no edge either way from this screen. "
+                    "Decide on growth durability, guidance and valuation vs history."
+                )
+            else:
+                parts.append(
+                    f"**Bias (paper):** {best_sym} currently screens cleaner on "
+                    "available RSI/trend/P/E/ROE cues — still verify guidance and valuation vs history."
+                )
         else:
             named = [s for s in mentioned if s]
             if symbol and symbol not in named:
@@ -1350,7 +1439,31 @@ def _compose_structured_answer_impl(
         de_v = comp_perf.get("debt_to_equity")
         if any(x is not None for x in (op_m, net_m, de_v)):
             parts.append(
-                f"• Operating margin: {_fmt(op_m)}% | Net margin: {_fmt(net_m)}% | D/E: {_fmt(de_v)}x"
+                f"• Operating margin: {_fmt(op_m)}% | Net margin: {_fmt(net_m)}% | "
+            f"D/E: {'n/a' if _fmt(de_v) == 'n/a' else _fmt(de_v) + 'x'}"
+            )
+        sh_pack = p0.get("shareholding") if isinstance(p0.get("shareholding"), dict) else {}
+        if sh_pack.get("ok"):
+            own_bits: list[str] = []
+            if sh_pack.get("promoter_pct") is not None:
+                own_bits.append(f"Promoter {sh_pack['promoter_pct']:.1f}%")
+            if sh_pack.get("institutional_pct") is not None:
+                cnt = sh_pack.get("institutions_count")
+                own_bits.append(
+                    f"FII/institutions {sh_pack['institutional_pct']:.1f}%"
+                    + (f" ({cnt} holders)" if cnt else "")
+                )
+            if own_bits:
+                grade_txt = str(sh_pack.get("grade") or "").replace("_", " ")
+                parts.append(
+                    "• Shareholding pattern: " + " · ".join(own_bits)
+                    + (f" — {grade_txt}" if grade_txt else "")
+                )
+            for flag in list(sh_pack.get("flags") or [])[:2]:
+                parts.append(f"  – {flag}")
+            parts.append(
+                "• Promoter pledge: not in the feed — check the NSE/BSE shareholding "
+                "pattern before sizing a position."
             )
         strengths = list(comp_perf.get("strengths") or [])
         if strengths:
@@ -2119,15 +2232,15 @@ def _compose_structured_answer_impl(
                 swing = ps.get("swing") or {}
                 mt = ps.get("medium_term") or {}
                 bias_line = (
-                    f"• Tape bias (estimate): intraday {intra.get('direction', 'n/a')} "
-                    f"(~{float(intra.get('probability') or 0):.0%}) · "
+                    f"• Tape bias (indicator score, not a probability): intraday {intra.get('direction', 'n/a')} "
+                    f"(score {float(intra.get('probability') or 0):.0%}) · "
                     f"swing {swing.get('direction', 'n/a')} "
-                    f"(~{float(swing.get('probability') or 0):.0%})"
+                    f"(score {float(swing.get('probability') or 0):.0%})"
                 )
                 if mt.get("direction"):
                     bias_line += (
                         f" · medium-term {mt.get('direction', 'n/a')} "
-                        f"(~{float(mt.get('probability') or 0):.0%})"
+                        f"(score {float(mt.get('probability') or 0):.0%})"
                     )
                 parts.append(bias_line)
                 ks = list(ps.get("key_signals") or [])
@@ -2184,7 +2297,8 @@ def _compose_structured_answer_impl(
             de_v = comp_perf.get("debt_to_equity")
             if any(x is not None for x in (op_m, net_m, de_v)):
                 parts.append(
-                    f"• Operating margin: {_fmt(op_m)}% | Net margin: {_fmt(net_m)}% | D/E: {_fmt(de_v)}x"
+                    f"• Operating margin: {_fmt(op_m)}% | Net margin: {_fmt(net_m)}% | "
+            f"D/E: {'n/a' if _fmt(de_v) == 'n/a' else _fmt(de_v) + 'x'}"
                 )
             strengths = list(comp_perf.get("strengths") or [])
             if strengths:

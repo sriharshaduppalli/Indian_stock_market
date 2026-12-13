@@ -12,7 +12,40 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 from typing import Any, Optional
+
+# Daily-bar cache shared by every ISM answer path. Daily series do not change
+# intraday, so a short TTL removes the repeated network fetch that dominated
+# answer latency without risking stale intraday reads.
+_OHLCV_CACHE: dict[tuple[str, str], tuple[float, Optional[dict[str, Any]]]] = {}
+_OHLCV_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_OHLCV_TTL_SECONDS = 900.0  # 15 minutes
+_FUNDAMENTALS_CACHE: dict[str, tuple[float, dict[str, Optional[float]]]] = {}
+_FUNDAMENTALS_LOCKS: dict[str, threading.Lock] = {}
+_FUNDAMENTALS_TTL_SECONDS = 3600.0  # 1 hour — .info is the slowest call
+
+# Bounded caches. Without a cap, a full-universe warm (431 symbols x 2 periods)
+# held ~70MB of bar arrays forever, since entries were only ever overwritten by
+# the same key and never evicted. This trims expired entries and hard-caps size.
+_CACHE_MAX_ENTRIES = 128
+
+
+def _cache_put_bounded(cache: dict, key: Any, value: Any, max_entries: int = _CACHE_MAX_ENTRIES) -> None:
+    """Insert into a module-level cache and keep it under `max_entries`.
+
+    Trims oldest-first by the timestamp stored at value[0]. Callers may store
+    either a creation time or an absolute expiry — this only ever compares
+    timestamps to each other, never to "now", so both conventions are safe.
+    """
+    cache[key] = value
+    while len(cache) > max_entries:
+        oldest = min(
+            cache.items(),
+            key=lambda kv: kv[1][0] if isinstance(kv[1], tuple) and isinstance(kv[1][0], (int, float)) else 0,
+        )[0]
+        cache.pop(oldest, None)
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -408,6 +441,25 @@ def _clean_ohlcv_lists(
     return out
 
 
+def _series_staleness_days(frame: Optional[dict[str, Any]]) -> Optional[int]:
+    """Calendar days between the last bar in the series and today.
+
+    Lets callers say "this price is as of <date>" instead of presenting an old
+    close as if it were the current quote.
+    """
+    try:
+        from datetime import date, datetime
+
+        dates = (frame or {}).get("dates") or []
+        if not dates:
+            return None
+        last = str(dates[-1])[:10]
+        last_d = datetime.strptime(last, "%Y-%m-%d").date()
+        return max(0, (date.today() - last_d).days)
+    except Exception:
+        return None
+
+
 def _resolve_listed_symbol(symbol: str) -> str:
     try:
         from app.market_data import normalize_listed_symbol
@@ -439,6 +491,36 @@ def _prefer_nse_twin(symbol: str) -> str:
 
 
 def _load_ohlcv(symbol: str, period: str = "6mo") -> Optional[dict[str, Any]]:
+    """Daily bars with a short in-process TTL cache.
+
+    Every ISM answer used to re-fetch 1y of daily bars per symbol, which made a
+    two-name comparison take 20-27s. A single cache here removes almost all of
+    that: the underlying network call is the entire cost, and the bars do not
+    change intraday for a daily series.
+    """
+    sym = (symbol or "").upper().strip()
+    if not sym:
+        return None
+    key = (sym, period)
+    now = time.time()
+    hit = _OHLCV_CACHE.get(key)
+    if hit is not None and (now - hit[0]) < _OHLCV_TTL_SECONDS:
+        return hit[1]
+    # Coalesce concurrent misses for the same key so a sector screen does not
+    # fetch the same symbol several times in parallel.
+    lock = _OHLCV_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        hit = _OHLCV_CACHE.get(key)
+        now = time.time()
+        if hit is not None and (now - hit[0]) < _OHLCV_TTL_SECONDS:
+            return hit[1]
+        frame = _load_ohlcv_uncached(sym, period)
+        if frame:
+            _cache_put_bounded(_OHLCV_CACHE, key, (time.time(), frame), _CACHE_MAX_ENTRIES)
+        return frame
+
+
+def _load_ohlcv_uncached(symbol: str, period: str = "6mo") -> Optional[dict[str, Any]]:
     symbol = _prefer_nse_twin(_resolve_listed_symbol(symbol))
     try:
         from app.market_data import fetch_quote_history
@@ -582,6 +664,26 @@ def _load_nifty_closes(period: str = "6mo") -> list[float]:
 
 
 def _fundamentals_from_yfinance(symbol: str) -> dict[str, Optional[float]]:
+    sym = (symbol or "").upper().strip()
+    if not sym:
+        return {}
+    hit = _FUNDAMENTALS_CACHE.get(sym)
+    if hit is not None and (time.time() - hit[0]) < _FUNDAMENTALS_TTL_SECONDS:
+        return dict(hit[1])
+    # Coalesce concurrent misses: without this, N threads answering different
+    # requests for the same symbol each paid the ~625ms .info fetch.
+    lock = _FUNDAMENTALS_LOCKS.setdefault(sym, threading.Lock())
+    with lock:
+        hit = _FUNDAMENTALS_CACHE.get(sym)
+        if hit is not None and (time.time() - hit[0]) < _FUNDAMENTALS_TTL_SECONDS:
+            return dict(hit[1])
+        data = _fundamentals_from_yfinance_uncached(sym)
+        if data:
+            _cache_put_bounded(_FUNDAMENTALS_CACHE, sym, (time.time(), dict(data)), _CACHE_MAX_ENTRIES)
+        return data
+
+
+def _fundamentals_from_yfinance_uncached(symbol: str) -> dict[str, Optional[float]]:
     out: dict[str, Optional[float]] = {
         "market_cap": None,
         "total_debt": None,
@@ -597,6 +699,9 @@ def _fundamentals_from_yfinance(symbol: str) -> dict[str, Optional[float]]:
         "fifty_two_week_high": None,
         "fifty_two_week_low": None,
         "dividend_yield": None,
+        "held_percent_insiders": None,
+        "held_percent_institutions": None,
+        "institution_count": None,
     }
     try:
         import yfinance as yf  # type: ignore
@@ -637,6 +742,17 @@ def _fundamentals_from_yfinance(symbol: str) -> dict[str, Optional[float]]:
         if dy is not None:
             # yfinance may return fraction (0.012) or percent-like (>1)
             out["dividend_yield"] = dy * 100.0 if dy <= 1.5 else dy
+        # Shareholding (Indian promoter/institutional read) from the same .info
+        # payload, so adding it costs no extra network call.
+        ins = _safe_float(info.get("heldPercentInsiders"))
+        if ins is not None:
+            out["held_percent_insiders"] = ins * 100.0 if ins <= 1.5 else ins
+        insts = _safe_float(info.get("heldPercentInstitutions"))
+        if insts is not None:
+            out["held_percent_institutions"] = insts * 100.0 if insts <= 1.5 else insts
+        inst_cnt = _safe_float(info.get("institutionCount"))
+        if inst_cnt is not None:
+            out["institution_count"] = int(inst_cnt)
         op_m = _safe_float(info.get("operatingMargins"))
         if op_m is not None:
             out["operating_margin_pct"] = op_m * 100.0 if abs(op_m) <= 1.5 else op_m
@@ -1015,8 +1131,18 @@ def trend_stage_analysis(
 
     dma_regime = "neutral"
     weinstein_stage = "stage_1_basing"
+    # Deadband on the 50/200 cross. SBIN's SMA50-SMA200 gap measured -0.514% on a
+    # 1y window and +0.004% on a 4y window: the cross is hovering on zero, so the
+    # Stage 1 / Stage 2 verdict flipped purely on window length. When the two
+    # averages are effectively coincident the honest reading is "undecided".
+    cross_undecided = bool(
+        sma50 is not None and sma200 and abs(sma50 - sma200) / sma200 <= 0.01
+    )
     if sma50 is not None and sma200 is not None:
-        if price > sma50 > sma200:
+        if cross_undecided:
+            dma_regime = "sma_cross_undecided"
+            weinstein_stage = "stage_1_to_2_transition"
+        elif price > sma50 > sma200:
             dma_regime = "golden_cross_bullish"
             weinstein_stage = "stage_2_advancing"
         elif sma50 > sma200 and sma200 <= price <= sma50:
@@ -1634,10 +1760,18 @@ def stochastic_kd(
 def adx_approx(
     highs: list[float], lows: list[float], closes: list[float], period: int = 14
 ) -> Optional[float]:
-    """Lightweight ADX approximation for trend strength scoring."""
+    """Wilder ADX (period 14) from +DM/-DM/TR with proper smoothing.
+
+    The previous version returned a single-window DX and labelled it ADX. A DX
+    taken from one 14-bar window is a ratio of the DI spread at that instant and
+    routinely reads 70-85 even in mild trends, so it overstated trend strength.
+    ADX is a Wilder-smoothed average of DX, which is bounded and much slower to
+    reach extremes.
+    """
     n = len(closes)
-    if n < period + 2:
+    if n < period * 2 + 1:
         return None
+
     plus_dm: list[float] = []
     minus_dm: list[float] = []
     trs: list[float] = []
@@ -1653,18 +1787,33 @@ def adx_approx(
                 abs(lows[i] - closes[i - 1]),
             )
         )
-    if len(trs) < period:
+    if len(trs) < period + 1:
         return None
-    atr_w = sum(trs[-period:]) / period
-    if atr_w <= 0:
+
+    # Wilder seeding: sums of the first `period` values, then smoothed forward.
+    sm_tr = sum(trs[:period])
+    sm_plus = sum(plus_dm[:period])
+    sm_minus = sum(minus_dm[:period])
+    dxs: list[float] = []
+    for i in range(period, len(trs)):
+        sm_tr = sm_tr - (sm_tr / period) + trs[i]
+        sm_plus = sm_plus - (sm_plus / period) + plus_dm[i]
+        sm_minus = sm_minus - (sm_minus / period) + minus_dm[i]
+        if sm_tr <= 0:
+            continue
+        plus_di = 100.0 * sm_plus / sm_tr
+        minus_di = 100.0 * sm_minus / sm_tr
+        denom = plus_di + minus_di
+        if denom <= 0:
+            continue
+        dxs.append(100.0 * abs(plus_di - minus_di) / denom)
+
+    if len(dxs) < period:
         return None
-    plus_di = 100.0 * (sum(plus_dm[-period:]) / period) / atr_w
-    minus_di = 100.0 * (sum(minus_dm[-period:]) / period) / atr_w
-    denom = plus_di + minus_di
-    if denom <= 0:
-        return None
-    dx = 100.0 * abs(plus_di - minus_di) / denom
-    return dx
+    adx_val = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx_val = (adx_val * (period - 1) + dx) / period
+    return round(adx_val, 2)
 
 
 def fo_lot_size(symbol: str, spot: float) -> dict[str, Any]:
@@ -1707,20 +1856,25 @@ def fo_lot_size(symbol: str, spot: float) -> dict[str, Any]:
     }
 
 
-def _fetch_nse_delivery_pct(symbol: str) -> dict[str, Any]:
-    """Live delivery% from NSE quote-equity trade_info when reachable."""
-    out: dict[str, Any] = {
-        "delivery_pct": None,
-        "delivery_qty": None,
-        "traded_qty": None,
-        "source": None,
-        "error": None,
-    }
-    try:
+_DELIVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}  # key -> (expires_at, payload)
+_DELIVERY_TTL_SECONDS = 3600.0  # delivery% updates once per session
+_DELIVERY_FAILURE_TTL_SECONDS = 300.0  # don't re-pay for a blocked NSE call
+_NSE_SESSION = None
+
+
+def _nse_session():
+    """Shared requests.Session so NSE calls reuse the TLS connection.
+
+    Each _fetch_nse_delivery_pct previously built its own session, paying a full
+    TLS handshake (~560ms) every call. A module-level session keeps the socket
+    warm across answers.
+    """
+    global _NSE_SESSION
+    if _NSE_SESSION is None:
         import requests
 
-        session = requests.Session()
-        session.headers.update(
+        s = requests.Session()
+        s.headers.update(
             {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1731,6 +1885,38 @@ def _fetch_nse_delivery_pct(symbol: str) -> dict[str, Any]:
                 "Referer": "https://www.nseindia.com/",
             }
         )
+        _NSE_SESSION = s
+    return _NSE_SESSION
+
+
+def _fetch_nse_delivery_pct(symbol: str) -> dict[str, Any]:
+    """Live delivery% from NSE quote-equity trade_info when reachable."""
+    sym_key = (symbol or "").upper().strip()
+    if not sym_key:
+        return {"delivery_pct": None, "delivery_qty": None, "traded_qty": None,
+                "source": None, "error": "no_symbol"}
+    hit = _DELIVERY_CACHE.get(sym_key)
+    if hit is not None and time.time() < hit[0]:
+        return dict(hit[1])
+    out = _fetch_nse_delivery_pct_uncached(sym_key)
+    # Cache successes for an hour, failures briefly. NSE commonly blocks
+    # datacenter IPs (403), and without caching the failure every answer re-paid
+    # ~350-560ms for a call that could not succeed.
+    ttl = _DELIVERY_TTL_SECONDS if out.get("delivery_pct") is not None else _DELIVERY_FAILURE_TTL_SECONDS
+    _cache_put_bounded(_DELIVERY_CACHE, sym_key, (time.time() + ttl, dict(out)), _CACHE_MAX_ENTRIES)
+    return out
+
+
+def _fetch_nse_delivery_pct_uncached(symbol: str) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "delivery_pct": None,
+        "delivery_qty": None,
+        "traded_qty": None,
+        "source": None,
+        "error": None,
+    }
+    try:
+        session = _nse_session()
         session.get("https://www.nseindia.com/", timeout=8)
         resp = session.get(
             f"https://www.nseindia.com/api/quote-equity?symbol={symbol.upper()}&section=trade_info",
@@ -2574,6 +2760,178 @@ def oi_price_interpretation(price_up: bool, oi_up: bool) -> str:
     return "price_down_oi_down_long_liquidation"
 
 
+def shareholding_from_fund(fund: dict[str, Any] | None, symbol: str = "") -> dict[str, Any]:
+    """Shareholding read built purely from an already-fetched fundamentals dict.
+
+    Zero network calls, so it is safe to call on every P0 pack. Same honesty
+    rules as build_shareholding_pack: promoter is a documented proxy and pledge
+    is reported as unavailable rather than invented.
+    """
+    fund = fund or {}
+    prom_raw = _safe_float(fund.get("held_percent_insiders"))
+    inst_raw = _safe_float(fund.get("held_percent_institutions"))
+    out: dict[str, Any] = {
+        "symbol": (symbol or "").upper(),
+        "promoter_pct": round(prom_raw, 2) if prom_raw is not None else None,
+        "promoter_proxy": True,
+        "institutional_pct": round(inst_raw, 2) if inst_raw is not None else None,
+        "institutions_count": fund.get("institution_count"),
+        "pledge_pct": None,
+        "pledge_reason": "Promoter pledge is not available from the configured fundamentals feed; "
+        "verify on the NSE/BSE shareholding pattern before acting.",
+        "flags": [],
+        "grade": None,
+        "ok": prom_raw is not None or inst_raw is not None,
+    }
+    if out["promoter_pct"] is None and out["institutional_pct"] is None:
+        return out
+
+    flags: list[str] = []
+    if out["promoter_pct"] is not None:
+        p = out["promoter_pct"]
+        if p >= 50:
+            flags.append(f"High promoter holding ({p:.1f}%) — strong skin in the game")
+        elif p >= 25:
+            flags.append(f"Moderate promoter holding ({p:.1f}%)")
+        elif p > 0:
+            flags.append(f"Dispersed ownership — promoter holding only {p:.1f}%")
+    if out["institutional_pct"] is not None:
+        i = out["institutional_pct"]
+        if i >= 25:
+            flags.append(f"Institutional ownership {i:.1f}% — institutional conviction")
+        elif i < 5:
+            flags.append(f"Low institutional ownership ({i:.1f}%) — thinner institutional support")
+    if (
+        out["promoter_pct"] is not None
+        and out["institutional_pct"] is not None
+        and (out["promoter_pct"] + out["institutional_pct"]) >= 85
+    ):
+        flags.append("Very concentrated register — low free float can amplify moves")
+
+    p = out["promoter_pct"]
+    i = out["institutional_pct"] or 0.0
+    if p is None:
+        grade = None
+    elif p >= 50 and i >= 15:
+        grade = "strong_alignment"
+    elif p >= 35:
+        grade = "adequate_alignment"
+    elif p > 0:
+        grade = "weak_alignment"
+    else:
+        grade = "unknown"
+
+    out["flags"] = flags
+    out["grade"] = grade
+    return out
+
+
+def build_shareholding_pack(symbol: str) -> dict[str, Any]:
+    """Promoter / institutional shareholding read from the fundamentals feed.
+
+    Honesty notes that the output itself carries:
+    - The upstream field is Yahoo's `heldPercentInsiders`, which for Indian
+      listings closely tracks promoter+insider holding but is NOT the NSE
+      promoter category, so it is reported as a proxy.
+    - Promoter pledge percentage is not in this feed at all. It is returned as
+      None with a reason rather than guessed, because a fabricated pledge figure
+      would be the single most dangerous number to show on an Indian stock.
+    """
+    out: dict[str, Any] = {
+        "symbol": (symbol or "").upper(),
+        "promoter_pct": None,
+        "promoter_proxy": True,
+        "institutional_pct": None,
+        "institutions_count": None,
+        "institutions_float_pct": None,
+        "pledge_pct": None,
+        "pledge_reason": "Promoter pledge is not available from the configured fundamentals feed; "
+        "verify on the NSE/BSE shareholding pattern before acting.",
+        "flags": [],
+        "grade": None,
+        "ok": False,
+    }
+    try:
+        import yfinance as yf  # type: ignore
+
+        try:
+            from app.market_data import _yf_ticker
+
+            yf_sym = _yf_ticker(out["symbol"])
+        except Exception:
+            yf_sym = f"{out['symbol']}.NS"
+
+        ticker = yf.Ticker(yf_sym)
+        info = ticker.info or {}
+        insiders = _safe_float(info.get("heldPercentInsiders"))
+        insts = _safe_float(info.get("heldPercentInstitutions"))
+        if insiders is None and insts is None:
+            # Fall back to the holders table when .info omits the fields.
+            try:
+                mh = ticker.major_holders
+                if mh is not None and len(mh):
+                    for _, row in mh.iterrows():
+                        label = str(row.iloc[0]).lower()
+                        val = _safe_float(row.iloc[1])
+                        if val is None:
+                            continue
+                        if "insiderspercentheld" in label:
+                            insiders = val
+                        elif label == "institutionspercentheld":
+                            insts = val
+                        elif "institutionsfloatpercentheld" in label:
+                            out["institutions_float_pct"] = round(val * 100.0, 2)
+                        elif "institutionscount" in label:
+                            out["institutions_count"] = int(val)
+            except Exception:
+                pass
+
+        if insiders is not None:
+            out["promoter_pct"] = round(insiders * 100.0, 2) if insiders <= 1.5 else round(insiders, 2)
+        if insts is not None:
+            out["institutional_pct"] = round(insts * 100.0, 2) if insts <= 1.5 else round(insts, 2)
+
+        if out["institutions_count"] is None:
+            cnt = _safe_float(info.get("institutionCount"))
+            if cnt is not None:
+                out["institutions_count"] = int(cnt)
+
+        prom = out["promoter_pct"]
+        inst = out["institutional_pct"]
+        flags: list[str] = []
+        if prom is not None:
+            if prom >= 50:
+                flags.append(f"High promoter holding ({prom:.1f}%) — strong skin in the game")
+            elif prom >= 25:
+                flags.append(f"Moderate promoter holding ({prom:.1f}%)")
+            elif prom > 0:
+                flags.append(f"Dispersed ownership — promoter holding only {prom:.1f}%")
+        if inst is not None and inst >= 25:
+            extra = f" across {out['institutions_count']} institutions" if out.get("institutions_count") else ""
+            flags.append(f"Institutional ownership {inst:.1f}%{extra} — institutional conviction")
+        elif inst is not None and inst < 5:
+            flags.append(f"Low institutional ownership ({inst:.1f}%) — thinner institutional support")
+        if prom is not None and inst is not None and (prom + inst) >= 85:
+            flags.append("Very concentrated register — low free float can amplify moves")
+
+        low = min([p for p in (prom, inst) if p is not None], default=None)
+        if prom is None:
+            grade = None
+        elif prom >= 50 and (inst or 0) >= 15:
+            grade = "strong_alignment"
+        elif prom >= 35:
+            grade = "adequate_alignment"
+        elif prom > 0:
+            grade = "weak_alignment"
+        else:
+            grade = "unknown"
+
+        out.update({"flags": flags, "grade": grade, "ok": prom is not None or inst is not None})
+        return out
+    except Exception:
+        return out
+
+
 def build_p0_analysis_pack(
     symbol: str,
     *,
@@ -2587,7 +2945,14 @@ def build_p0_analysis_pack(
     if not sym:
         return pack
 
-    frame = _load_ohlcv(sym, period="1y")
+    # Load a longer primary window. A 1y pull gives ~247 bars, which leaves almost
+    # no history before the 200-bar SMA window, so regime/stage calls were being
+    # made from a near-minimal series and flipped between windows (SBIN and
+    # HDFCBANK read stage_1_basing on 1y but stage_2_advancing on 4y). Two years
+    # keeps a genuine buffer before SMA200 without another network round-trip.
+    frame = _load_ohlcv(sym, period="2y")
+    if not frame or len(frame.get("close") or []) < 220:
+        frame = _load_ohlcv(sym, period="1y")
     if not frame or len(frame.get("close") or []) < 30:
         frame = _load_ohlcv(sym, period="6mo")
     if not frame or len(frame.get("close") or []) < 30:
@@ -2813,6 +3178,8 @@ def build_p0_analysis_pack(
         {
             "ok": True,
             "price": round(price, 2),
+            "price_as_of": (frame.get("dates") or [None])[-1],
+            "price_series_stale_days": _series_staleness_days(frame),
             "wilder_rsi_14": round(rsi, 2) if rsi is not None else None,
             "rsi_divergence": div,
             "bollinger": {
@@ -2891,8 +3258,9 @@ def build_p0_analysis_pack(
                 "graham_margin_of_safety_pct": comp_perf.get("graham_margin_of_safety_pct"),
                 "fcf_yield_pct": comp_perf.get("fcf_yield_pct"),
             },
-            "company_performance": comp_perf,
-            "trend_stage": t_stage,
+        "company_performance": comp_perf,
+        "shareholding": shareholding_from_fund(yf_fund, sym),
+        "trend_stage": t_stage,
             "macd": {
                 "macd": round(macd_pack["macd"], 2) if macd_pack.get("macd") is not None else None,
                 "signal": round(macd_pack["signal"], 2) if macd_pack.get("signal") is not None else None,

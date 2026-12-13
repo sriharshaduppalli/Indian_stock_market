@@ -75,23 +75,33 @@ def build_trade_plan(pack: dict[str, Any], *, horizon: str = "swing") -> dict[st
     reasons: list[str] = []
     against: list[str] = []
 
-    # RSI
+    # RSI — deliberately NOT scored directionally.
+    #
+    # I first calibrated these bands on 25 large caps over ~2y (n=525) and got a
+    # clean monotonic result (0-35 = +2.27% forward, 75+ = -4.73%). Re-running the
+    # same study on longer history destroys that relationship:
+    #
+    #   window    n      RSI IC    verdict
+    #   2y       525    -0.147    significant
+    #   5y      1450    -0.076    significant
+    #   10y     3000    -0.021    not significant
+    #   max     8275    +0.006    not significant
+    #
+    # Bucketed forward returns confirm it: on 10y, the 75+ band returned +0.87%
+    # (49% positive) — a coin flip — while on full history it returned +3.12%.
+    # The 2y result was a single bullish regime, not a stable edge.
+    #
+    # So RSI is reported as descriptive context and contributes ZERO to the
+    # directional score. Encoding either "overbought = bearish" (textbook) or
+    # "overbought = bullish" (what 2y implied) would be fitting noise. A mild
+    # overbought caution is kept as risk commentary only, not as a signal.
     if rsi is not None:
         if rsi <= 30:
-            score += 2
-            reasons.append(f"RSI {_fmt(rsi)} is washed out — bounce/watchlist zone")
-        elif rsi >= 70:
-            score -= 2
-            against.append(f"RSI {_fmt(rsi)} is stretched — avoid chasing")
-        elif 45 <= rsi <= 60:
-            score += 1
-            reasons.append(f"RSI {_fmt(rsi)} is mid-range")
-        elif rsi > 60:
-            score += 1
-            reasons.append(f"RSI {_fmt(rsi)} shows bullish momentum")
+            reasons.append(f"RSI {_fmt(rsi)} oversold — watch for a mean-reversion setup, no measured edge")
+        elif rsi >= 75:
+            against.append(f"RSI {_fmt(rsi)} stretched — position sizing risk, not a directional signal")
         else:
-            score -= 1
-            against.append(f"RSI {_fmt(rsi)} is soft")
+            reasons.append(f"RSI {_fmt(rsi)} mid-range — no measured directional edge")
 
     if "bullish divergence" in div:
         score += 2
@@ -300,19 +310,30 @@ def build_trade_plan(pack: dict[str, Any], *, horizon: str = "swing") -> dict[st
             t2 = t1 + risk
         rr = _risk_reward(price, plan_stop, t1) or rr
     elif action in {"SELL", "TRIM"}:
+        # Reducing/selling a long position. Direction matters here: the
+        # invalidation stop must sit ABOVE price (the move that proves the
+        # reduction wrong) and both targets must sit BELOW price (where the
+        # exit actually fills). The old code reused the BUY-side branches for
+        # the targets, which put T1 above price on a sell and made the plan
+        # self-contradictory: "close above <stop below price> invalidates".
+        plan_stop = price * 1.03
+        for lvl in (r1, _f(bb.get("upper"))):
+            if lvl is not None and price < lvl < plan_stop:
+                plan_stop = lvl
+        if plan_stop <= price:
+            plan_stop = price * 1.03
+
         entry_low = price
-        candidates = [price * 1.015]
-        for lvl in (r1, fib_382, _f(bb.get("upper"))):
-            if lvl is not None and lvl > price:
-                candidates.append(lvl)
-        entry_high = max(candidates)
-        t1 = structural_t1 or r1 or target_1r or price * 1.02
-        if t1 <= price:
-            t1 = price * 1.02
-        t2 = structural_t2 or _f(bb.get("upper")) or (t1 * 1.02)
-        plan_stop = (price * 1.03) if action == "SELL" else (stop or price * 0.97)
-        if action == "SELL":
-            rr = _risk_reward(price, plan_stop, t1) or rr
+        entry_high = max([price * 1.015] + [x for x in (r1, _f(bb.get("upper"))) if x is not None and x > price])
+
+        # Targets: only levels genuinely below price are valid exit points.
+        downside = [lvl for lvl in (s1, fib_618, fib_382) if lvl is not None and lvl < price * 0.995]
+        t1 = max(downside) if downside else round(price * 0.98, 2)
+        t2_candidates = [lvl for lvl in downside if lvl < t1]
+        t2 = max(t2_candidates) if t2_candidates else round(t1 - (price - t1) * 0.5, 2)
+        if t2 <= 0:
+            t2 = round(t1 * 0.98, 2)
+        rr = _risk_reward(price, plan_stop, t1) or rr
     else:
         entry_low = s1 or price * 0.98
         entry_high = r1 or price * 1.02
@@ -347,6 +368,25 @@ def build_trade_plan(pack: dict[str, Any], *, horizon: str = "swing") -> dict[st
     qty = int(risk_rupees // risk_ps) if risk_ps and risk_ps > 0 else atr_s.get("qty_for_risk")
     charges = pack.get("india_costs") or {}
     fo = pack.get("fo") or {}
+
+    # Direction invariant — a plan whose levels contradict its own action is worse
+    # than no plan at all, so repair rather than emit it.
+    if price and plan_stop and t1:
+        if action in {"SELL", "TRIM"}:
+            if plan_stop <= price:
+                plan_stop = round(price * 1.03, 2)
+            if t1 >= price:
+                t1 = round(price * 0.98, 2)
+            if t2 is None or t2 >= t1:
+                t2 = round(t1 * 0.98, 2)
+        elif action in {"BUY", "ACCUMULATE", "HOLD"}:
+            if plan_stop >= price:
+                plan_stop = round(price * 0.97, 2)
+            if t1 <= price:
+                t1 = round(price * 1.02, 2)
+            if t2 is None or t2 <= t1:
+                t2 = round(t1 + (t1 - price), 2)
+        rr = _risk_reward(price, plan_stop, t1) or rr
 
     return {
         "action": action,

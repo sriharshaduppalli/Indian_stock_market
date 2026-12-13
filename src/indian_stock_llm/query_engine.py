@@ -199,16 +199,17 @@ def _live_quote_knowledge_item(symbol: str) -> KnowledgeItem | None:
             return None
         last, pct = yf_pair
     pct_s = f"{pct:+.2f}%" if pct is not None else "n/a"
+    # Market-open state is computed locally (app.market_session already models
+    # NSE hours, Saturday/Sunday and the holiday calendar). Calling nsepython's
+    # nse_marketStatus here cost ~1.8s of network time per answer for a value
+    # that changes once a day, and it was the single largest fixed cost on the
+    # quote path.
     market_note = ""
     try:
-        from nsepython import nse_marketStatus  # type: ignore
+        from app.market_session import is_within_equity_session
 
-        status = nse_marketStatus()
-        if isinstance(status, dict):
-            state = status.get("marketState") or status.get("status") or status
-            market_note = f" NSE market status snapshot: {state}."
-        elif status:
-            market_note = f" NSE market status snapshot: {status}."
+        state = "open" if is_within_equity_session() else "closed"
+        market_note = f" NSE cash session is currently {state}."
     except Exception:
         market_note = ""
     content = (
@@ -640,7 +641,22 @@ class StockMarketAssistant:
             )
         return "This response is informational and should be validated against live market data."
 
-    def ask(self, query: str, market_context: dict | None = None) -> AssistantResponse:
+    def ask(
+        self,
+        query: str,
+        market_context: dict | None = None,
+        *,
+        image_base64: str | None = None,
+        image_bytes: bytes | None = None,
+    ) -> AssistantResponse:
+        # A screenshot is a first-class input: ISM reads it itself rather than
+        # requiring the caller to pre-OCR or route it through another model.
+        if image_base64 or image_bytes:
+            market_context = dict(market_context or {})
+            if image_base64:
+                market_context.setdefault("order_snapshot_base64", image_base64)
+            if image_bytes:
+                market_context.setdefault("order_snapshot_bytes", image_bytes)
         learn_query = query
         try:
             from .query_language import learning_query_fields
@@ -706,6 +722,78 @@ class StockMarketAssistant:
             )
         self.learning_manager.record_feedback(query=query, intent=intent)
         self.learning_manager.record_anonymized_feedback(query=query, intent=intent)
+
+        # Native ISM Order Snapshot & Order-Book X-Ray handler (zero external LLMs).
+        # A screenshot is a first-class input: order books, holdings and market
+        # depth captures are all read and analysed inside ISM itself.
+        try:
+            from .order_xray import build_orders_xray_answer, is_order_xray_request
+
+            routed_order_q = learn_query or query
+            ctx = market_context if isinstance(market_context, dict) else {}
+            snap_b64 = ctx.get("order_snapshot_base64")
+            snap_bytes = ctx.get("order_snapshot_bytes")
+            order_rows = ctx.get("order_rows")
+            db_orders = ctx.get("db_orders")
+            if is_order_xray_request(
+                routed_order_q,
+                order_snapshot_base64=snap_b64,
+                order_rows=order_rows,
+                order_snapshot_bytes=snap_bytes,
+            ):
+                xray = build_orders_xray_answer(
+                    query=routed_order_q,
+                    order_snapshot_base64=snap_b64,
+                    order_snapshot_bytes=snap_bytes,
+                    order_rows=order_rows,
+                    db_orders=db_orders,
+                )
+                return AssistantResponse(
+                    intent="order_xray",
+                    category="analysis",
+                    answer=xray["answer"],
+                    confidence=float(xray.get("confidence") or 0.92),
+                    citations=("ism_order_xray", "ism_p0_quant_pack"),
+                    disclaimer=self._policy_disclaimer(intent),
+                    safe_for_trading_advice=False,
+                    policy_reason=policy_decision.reason,
+                )
+        except Exception:
+            pass
+
+        # Native ISM small-talk and sector-screen handlers. These previously lived
+        # only in the BYSEL app layer, so the custom LLM refused "hello" and
+        # "best pharma stocks" when used on its own.
+        try:
+            from .desk_screen import build_sector_screen, build_small_talk_response, detect_sector
+
+            chit = build_small_talk_response(query)
+            if chit:
+                return AssistantResponse(
+                    intent="small_talk",
+                    category="analysis",
+                    answer=chit,
+                    confidence=0.9,
+                    citations=("ism_small_talk",),
+                    disclaimer=self._policy_disclaimer(intent),
+                    safe_for_trading_advice=False,
+                    policy_reason=policy_decision.reason,
+                )
+            if intent == "sector_screen" or detect_sector(query):
+                screen = build_sector_screen(query)
+                if screen:
+                    return AssistantResponse(
+                        intent="sector_screen",
+                        category="analysis",
+                        answer=screen,
+                        confidence=0.85,
+                        citations=("ism_sector_screen", "ism_p0_quant_pack"),
+                        disclaimer=self._policy_disclaimer(intent),
+                        safe_for_trading_advice=False,
+                        policy_reason=policy_decision.reason,
+                    )
+        except Exception:
+            pass
 
         # Prefer deterministic education pack for definitions / equations.
         # Skip when the user asks for a live indicator on a named symbol,
@@ -856,6 +944,59 @@ class StockMarketAssistant:
                 "isin": (resolved_entity or {}).get("isin") or "n/a",
             }
         # Soft retrieval — do not hard-filter by tag (that emptied results before).
+        #
+        # ISM must be able to answer on its own maths. Previously the P0 quant pack
+        # was only ever *read* from market_context["p0_math"], which only the BYSEL
+        # backend populated — so the custom LLM alone replied "I need a listed
+        # NSE/BSE symbol" to basic price/structure questions. Compute it here when
+        # the caller did not supply one.
+        ctx_symbol = ""
+        if isinstance(market_context, dict):
+            ctx_symbol = str(market_context.get("symbol") or "").strip().upper()
+        if not ctx_symbol and isinstance(resolved_entity, dict):
+            ctx_symbol = str(resolved_entity.get("symbol") or "").strip().upper()
+        if not ctx_symbol:
+            # The instrument master can miss a valid ticker; the query contract
+            # already resolves symbols from the sentence itself, so use it before
+            # giving up and asking the user for a symbol they just typed.
+            try:
+                from .query_contract import resolve_query_contract
+
+                _qc = resolve_query_contract(learn_query or query)
+                ctx_symbol = str(getattr(_qc.slots, "symbol", "") or "").strip().upper()
+            except Exception:
+                ctx_symbol = ""
+        if ctx_symbol and isinstance(market_context, dict):
+            existing_p0 = market_context.get("p0_math")
+            if not (isinstance(existing_p0, dict) and existing_p0.get("ok")):
+                try:
+                    from .analysis_math import build_p0_analysis_pack
+
+                    self_pack = build_p0_analysis_pack(ctx_symbol)
+                    if isinstance(self_pack, dict) and self_pack.get("ok"):
+                        market_context = dict(market_context)
+                        market_context["p0_math"] = self_pack
+                        # The composer reads current_price for every price line.
+                        # Without it a self-computed answer showed "₹n/a" even
+                        # though the pack held the price.
+                        if self_pack.get("price") is not None:
+                            market_context.setdefault("current_price", self_pack["price"])
+                except Exception:
+                    pass
+        elif ctx_symbol and market_context is None:
+            try:
+                from .analysis_math import build_p0_analysis_pack
+
+                self_pack = build_p0_analysis_pack(ctx_symbol)
+                if isinstance(self_pack, dict) and self_pack.get("ok"):
+                    market_context = {
+                        "symbol": ctx_symbol,
+                        "p0_math": self_pack,
+                        "current_price": self_pack.get("price"),
+                    }
+            except Exception:
+                pass
+
         search_query = learn_query or query
         if getattr(self.config, "language_graph_enabled", True):
             try:
@@ -1194,18 +1335,37 @@ class StockMarketAssistant:
                     "event_blackout": getattr(signals, "event_blackout", None),
                     "advice": getattr(signals, "advice", "HOLD"),
                 }
+
+            # Closed-loop learning: persist the call so it can be scored against
+            # the realised move once its horizon elapses. Without this the system
+            # can never know whether its own signals work. Never blocks the answer.
+            if prediction_signals and ctx_symbol:
+                try:
+                    from .prediction_ledger import record_predictions
+
+                    _p0c = market_context.get("p0_math") if isinstance(market_context, dict) else None
+                    record_predictions(
+                        symbol=ctx_symbol,
+                        signals=prediction_signals,
+                        price_at_call=(_p0c or {}).get("price") if isinstance(_p0c, dict) else None,
+                        as_of_date=(_p0c or {}).get("price_as_of") if isinstance(_p0c, dict) else None,
+                    )
+                except Exception:
+                    pass
+
             answer_parts = [generated.answer.strip()]
             if deterministic_note:
                 answer_parts.append(deterministic_note)
             if prediction_signals:
                 ps = prediction_signals
                 answer_parts.append(
-                    "**Multi-horizon outlook (estimate, not a guarantee):**\n"
+                    "**Multi-horizon outlook (indicator bias, not a calibrated probability):**\n"
                     f"• Call: {ps.get('advice') or 'HOLD'}\n"
-                    f"• Intraday: {ps['intraday']['direction']} (~{ps['intraday']['probability']:.0%})\n"
-                    f"• Swing: {ps['swing']['direction']} (~{ps['swing']['probability']:.0%})\n"
-                    f"• Medium-term: {ps['medium_term']['direction']} (~{ps['medium_term']['probability']:.0%})\n"
-                    f"• Key cues: {'; '.join(ps.get('key_signals') or []) or 'n/a'}"
+                    f"• Intraday: {ps['intraday']['direction']} (bias score {ps['intraday']['probability']:.0%})\n"
+                    f"• Swing: {ps['swing']['direction']} (bias score {ps['swing']['probability']:.0%})\n"
+                    f"• Medium-term: {ps['medium_term']['direction']} (bias score {ps['medium_term']['probability']:.0%})\n"
+                    f"• Key cues: {'; '.join(ps.get('key_signals') or []) or 'n/a'}\n"
+                    "• The score counts how many indicators lean each way; it is not a backtested hit rate."
                 )
             elif prediction_note.strip():
                 answer_parts.append(prediction_note.strip())
@@ -1229,7 +1389,41 @@ class StockMarketAssistant:
                 "kb_size": len(self.knowledge_base.items),
             }
 
-            confidence = min(MAX_CONFIDENCE, BASE_CONTEXT_CONFIDENCE + CONFIDENCE_PER_CONTEXT_ITEM * len(context_items))
+            # Confidence must reflect the ANALYSIS, not how many knowledge-base
+            # snippets were retrieved. Previously it was 0.65 + 0.1*n_hits, so an
+            # answer built with zero price data still reported 0.95 simply because
+            # three generic KB articles matched. With OHLCV unavailable the same
+            # query answered "Matched instrument: RELIANCE" at 0.95 confidence.
+            _p0 = (market_context or {}).get("p0_math") if isinstance(market_context, dict) else None
+            _p0_live = bool(isinstance(_p0, dict) and _p0.get("ok"))
+            _wants_live_data = intent in {
+                "price_action", "stock_analysis", "fundamentals", "prediction",
+                "compare", "events_news", "overview", "technical",
+            }
+            if _wants_live_data:
+                if _p0_live:
+                    # Real bars + indicators behind the answer.
+                    confidence = min(MAX_CONFIDENCE, 0.72 + 0.03 * min(len(context_items), 6))
+                elif ctx_symbol:
+                    # A stock/price question answered without price data is an
+                    # instrument-identification stub, not an analysis.
+                    confidence = 0.40
+                else:
+                    # Wanted live data but no resolvable symbol — this is a
+                    # "name a ticker" reply, not an answer. Never score it high.
+                    confidence = 0.30
+            else:
+                confidence = min(
+                    MAX_CONFIDENCE,
+                    BASE_CONTEXT_CONFIDENCE + CONFIDENCE_PER_CONTEXT_ITEM * len(context_items),
+                )
+            if not _p0_live and _wants_live_data and ctx_symbol:
+                answer_parts_note = (
+                    "• Live price data was unavailable for this answer, so no price-derived "
+                    "levels are shown. Re-ask once quotes are reachable."
+                )
+                answer = answer + "\n\n" + answer_parts_note
+                diagnostics["error_reason"] = "no_live_price_data"
         else:
             answer = (
                 "I could not find enough domain context in the local Indian-market knowledge pack. "
@@ -1308,8 +1502,20 @@ class StockMarketAssistant:
             diagnostics=diagnostics,
         )
 
-    def query(self, query: str, market_context: dict | None = None) -> dict[str, Any]:
-        response = self.ask(query, market_context=market_context)
+    def query(
+        self,
+        query: str,
+        market_context: dict | None = None,
+        *,
+        image_base64: str | None = None,
+        image_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        response = self.ask(
+            query,
+            market_context=market_context,
+            image_base64=image_base64,
+            image_bytes=image_bytes,
+        )
         feedback_metrics = self.learning_manager.feedback_metrics()
         safety_metrics = self.safety_policy.audit_summary()
         answer = response.answer
