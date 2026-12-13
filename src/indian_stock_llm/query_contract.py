@@ -348,10 +348,12 @@ def _symbol_candidates(query: str) -> list[str]:
         pass
     found: list[str] = []
     catalog_check = None
+    catalog_skip = None
     try:
-        from app.stock_enricher import _is_catalog_symbol
+        from app.stock_enricher import _is_catalog_symbol, _should_skip_catalog_token
 
         catalog_check = _is_catalog_symbol
+        catalog_skip = _should_skip_catalog_token
     except Exception:
         catalog_check = None
     for match in _TICKER_RE.finditer(raw.upper()):
@@ -366,6 +368,10 @@ def _symbol_candidates(query: str) -> list[str]:
             if re.search(r"\b(cagr|calculate|compute|sip|lumpsum|from\s+\d+\s+to\s+\d+)\b", raw.lower()):
                 continue
         if catalog_check is not None and not catalog_check(token):
+            continue
+        if catalog_skip is not None and catalog_skip(token, raw, []):
+            # The backend's skip rules also cover commodity phrases such as
+            # "crude oil" shadowing the OIL ticker.
             continue
         found.append(token)
     return list(dict.fromkeys(found))
