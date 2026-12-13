@@ -160,8 +160,10 @@ def test_entity_resolution_includes_isin_level_match(tmp_path: Path) -> None:
     response = assistant.ask("Give analysis for Infosys Limited and ISIN INE009A01021")
 
     assert response.intent == "stock_analysis"
-    # The snapshot card names the resolved ticker and echoes the ISIN.
-    assert response.answer.startswith("**INFY**")
+    # The entity resolves to INFY with its ISIN whether or not live quotes are
+    # reachable (CI runners often have no quote feed — the honest no-price card
+    # still names the instrument and its ISIN).
+    assert "INFY" in response.answer
     assert "INE009A01021" in response.answer
 
 
