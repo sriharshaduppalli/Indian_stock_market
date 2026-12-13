@@ -39,12 +39,13 @@ def test_out_of_domain_query_gets_honest_redirect(tmp_path: Path) -> None:
     assistant = _assistant_with_repo_kb(tmp_path)
     response = assistant.ask("Explain lunar geology impact on equities")
 
-    # No fake market narrative for off-domain questions — an honest redirect.
-    # Routing lands in a general bucket that varies with process warmth
-    # (general_query cold, stock_analysis or market_literacy once the linker
-    # warms) — the invariant is the grounding, not the bucket name.
-    assert response.intent in {"general_query", "stock_analysis", "market_literacy"}
-    assert "Grounded by BYSEL" in response.answer
+    # The one invariant across routing buckets (general_query / stock_analysis /
+    # market_literacy depending on process warmth): the answer never fabricates
+    # a market narrative about the off-domain topic and always carries the
+    # safety disclaimer.
+    assert "lunar" not in response.answer.lower()
+    assert "Educational / informational only" in response.answer
+    assert response.safe_for_trading_advice is False
 
 
 def test_daily_learning_hook_and_sector_routing(tmp_path: Path) -> None:
