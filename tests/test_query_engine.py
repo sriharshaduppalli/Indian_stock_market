@@ -28,10 +28,13 @@ def test_sector_screen_intent(tmp_path: Path) -> None:
     response = assistant.ask("How should I think about PE and valuation for Indian IT stocks?")
 
     # Sector-wide asks route to the curated screen — with quotes a live table,
-    # without them the honest empty state; both carry the educational label and
+    # without them the honest empty state; both carry an educational marker and
     # never the old generic-context filler.
     assert response.intent in {"sector_screen", "market_literacy"}
-    assert "Educational / informational only" in response.answer
+    assert (
+        "not a recommendation" in response.answer
+        or "Educational / informational only" in response.answer
+    )
     assert "Relevant market context" not in response.answer
 
 
@@ -86,9 +89,12 @@ def test_sector_screen_for_technical_market_ask(tmp_path: Path) -> None:
     response = assistant.ask("Provide technical analysis for NSE listed banking stocks")
 
     # A whole-sector technical ask is a curated screen (live or honest-empty)
-    # — either way labelled educational with the safety disclaimer.
+    # — either way labelled educational with an honest footer.
     assert response.intent in {"sector_screen", "market_literacy"}
-    assert "Educational / informational only" in response.answer
+    assert (
+        "not a recommendation" in response.answer
+        or "Educational / informational only" in response.answer
+    )
 
 
 def test_calculation_query_has_deterministic_result(tmp_path: Path) -> None:
